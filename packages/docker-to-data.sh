@@ -40,6 +40,7 @@ dst=/data/docker
 marker=/data/.docker-to-data
 rsync_flags=(-aHAXSx --numeric-ids --delete)
 
+args=("$@")
 go=0
 allow_stop=0
 rollback=0
@@ -89,7 +90,9 @@ stop_docker() {
   systemctl stop docker.socket docker.service || return 1
   for _ in $(seq 120); do
     # Docker's own containers' shims (namespace moby), not other containerds'
-    if [ ! -e /run/docker.pid ] && ! pgrep -f 'containerd-shim.*moby' >/dev/null; then
+    # and Docker's own containerd, which writes under $src/containerd
+    if [ ! -e /run/docker.pid ] && ! pgrep -f 'containerd-shim.*moby' >/dev/null &&
+      ! pgrep -f 'docker/containerd/containerd\.toml' >/dev/null; then
       return 0
     fi
     sleep 1
@@ -213,6 +216,21 @@ if [ "$go" = 0 ]; then
 fi
 
 # ---- the move -----------------------------------------------------------------
+# In a unit of its own, so a dropped ssh session can't stop it with Docker
+# down; this shell follows its journal and returns its exit status.
+if [ -z "${DOCKER_TO_DATA_UNIT:-}" ]; then
+  say "running as the unit docker-to-data; it carries on if this session drops (journalctl -u docker-to-data)"
+  journalctl -f -o cat -n 0 -u docker-to-data &
+  follow=$!
+  rc=0
+  systemd-run --unit=docker-to-data --collect --wait --quiet \
+    --setenv=PATH="$PATH" --setenv=DOCKER_TO_DATA_UNIT=1 \
+    ${DOCKER_TO_DATA_TEST_ABORT:+--setenv=DOCKER_TO_DATA_TEST_ABORT=1} \
+    "$0" "${args[@]}" || rc=$?
+  sleep 2
+  kill "$follow" 2>/dev/null || true
+  exit "$rc"
+fi
 if [ -n "$flake" ]; then
   say "1/6 building ${flake%%#*}#nixosConfigurations.${flake#*#}"
   system=$(nix build --no-link --print-out-paths "${flake%%#*}#nixosConfigurations.${flake#*#}.config.system.build.toplevel")
@@ -256,9 +274,14 @@ if [ -n "$system" ]; then
   say "5/6 applying $system"
   if ! { nix-env -p /nix/var/nix/profiles/system --set "$system" &&
     "$system/bin/switch-to-configuration" switch; }; then
-    # it may have bound the disk already, from an exact copy
-    on_disk || start_docker || true
-    die "the switch failed; Docker is $(systemctl is-active docker.service) on $(on_disk && echo the disk || echo $src); look, then run again"
+    if on_disk; then
+      # often a unit that has nothing to do with this; the disk holds the
+      # exact copy, so carry on to the checks
+      say "the switch reported a failure (systemctl --failed), but $dst is bound: going on"
+    else
+      start_docker || true
+      die "the switch failed; Docker started again on $src; the config may be applied, and a boot would bind $dst (an exact copy from before this start): run again before one"
+    fi
   fi
 fi
 say "5/6 binding $dst onto $src"
