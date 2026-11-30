@@ -14,6 +14,8 @@
 #   docker ps -q   # empty
 #   sudo systemctl stop docker.socket docker.service
 #   sudo systemctl start var-lib-docker.mount docker.socket docker.service
+# A host that ran Docker before it had the disk (arm-dev) has images to keep:
+# packages/docker-to-data.sh copies them over and moves Docker.
 { pkgs, ... }:
 
 {

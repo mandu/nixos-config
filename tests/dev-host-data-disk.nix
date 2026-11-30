@@ -5,8 +5,17 @@
 { pkgs, lib, ... }:
 
 let
+  # an image to move: busybox, serving /srv over HTTP (like arm-dev's
+  # registry, with its data on the disk)
+  probe = pkgs.dockerTools.buildLayeredImage {
+    name = "probe";
+    tag = "1";
+    contents = [ pkgs.busybox ];
+    config.Cmd = [ "httpd" "-f" "-p" "8080" "-h" "/srv" ];
+  };
   base = {
     virtualisation.docker.enable = true;
+    environment.systemPackages = [ pkgs.curl ];
     # a user like the dev hosts' one, whose zsh reads /etc/zshenv
     programs.zsh.enable = true;
     users.users.dev = {
@@ -15,6 +24,7 @@ let
       shell = pkgs.zsh;
     };
     virtualisation.memorySize = 1536;
+    virtualisation.diskSize = 2048;
     # Hetzner's hosts have no KVM: under TCG, more vCPUs, cheap pointer
     # authentication on ARM (QEMU's default is slow to emulate), and time
     # for devices to show up (udev can take minutes on a busy host; the
@@ -45,8 +55,9 @@ in
     plain = {
       imports = [ base ../modules/dev-host-data-disk.nix ];
     };
-    # x86-dev's path: running, Docker up, the disk attached before the
-    # config that mounts it; then a switch to that config.
+    # arm-dev's path: running, Docker up on /, the disk attached and
+    # mounted by hand before the config; then a switch to that config, and
+    # docker-to-data moves Docker's data onto the disk.
     late = {
       imports = [ base ];
       virtualisation.qemu.options = atBoot 4712;
@@ -60,12 +71,13 @@ in
   };
 
   testScript = ''
+    import shutil
     import subprocess
 
     def volume(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "wb") as f:
-            f.truncate(256 * 1024 * 1024)
+            f.truncate(1024 * 1024 * 1024)
         subprocess.run(["${pkgs.e2fsprogs}/bin/mkfs.ext4", "-q", "-F", str(path)], check=True)
 
     def diagnose(m):
@@ -147,29 +159,82 @@ in
         docker_on_disk(plain)
         plain.shutdown()
 
-    with subtest("disk first, config later (a switch): mounted, Docker left alone"):
+    def serves(m, text):
+        m.wait_until_succeeds(f"curl -fsS http://127.0.0.1:5075/ | grep -qx {text}", timeout=300)
+
+    with subtest("disk first, mounted by hand, config later (a switch): Docker left alone"):
         volume(late.state_dir / "vol.img")
         late.wait_for_unit("docker.service", timeout=1800)
         late.wait_until_succeeds("test -e /dev/disk/by-id/scsi-0HC_Volume_4712", timeout=600)
         late.fail("test -e /dev/rc-data")
+        late.succeed("mkdir -p /data && mount /dev/disk/by-id/scsi-0HC_Volume_4712 /data")
+        # what arm-dev runs: a registry-like container that comes back by
+        # itself, serving data from the disk; a task that doesn't
+        late.succeed("mkdir -p /data/srv && echo hello > /data/srv/index.html")
+        late.succeed("docker load -i ${probe}")
+        late.succeed("docker run -d --name reg --restart unless-stopped -p 127.0.0.1:5075:8080 -v /data/srv:/srv probe:1")
+        late.succeed("docker exec reg sh -c 'echo layer > /layer'")
         late.succeed("docker volume create before")
+        late.succeed("docker run --rm -v before:/v probe:1 sh -c 'echo vol > /v/f'")
+        late.succeed("docker run -d --name task probe:1 sleep 100000")
+        serves(late, "hello")
         pid = docker_pid(late)
         out = late.succeed("/run/current-system/specialisation/disk/bin/switch-to-configuration test 2>&1")
         print(out)
-        wait_mounted(late, "/data")
         late.wait_for_unit("rc-data-dirs.service")
+        late.succeed("mountpoint -q /data")
+        late.succeed("test -e /dev/rc-data")
         late.fail("mountpoint -q /var/lib/docker")
         assert docker_pid(late) == pid, "the switch restarted Docker"
         assert claude_tmpdir(late) == "/data/tmp", claude_tmpdir(late)
         late.succeed("docker volume inspect before")
         late.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
+
+    with subtest("docker-to-data: a dry run, then a refusal, change nothing"):
+        print(late.succeed("docker-to-data 2>&1"))
+        out = late.fail("docker-to-data --go 2>&1")
+        print(out)
+        assert "task (no)" in out, out
+        assert docker_pid(late) == pid, "Docker restarted"
+        late.fail("mountpoint -q /var/lib/docker")
+        late.succeed("test -z \"$(ls -A /data/docker)\"")
+
+    def moved(m):
+        docker_on_disk(m)
+        serves(m, "hello")
+        assert m.succeed("docker exec reg cat /layer").strip() == "layer"
+        assert m.succeed("docker run --rm -v before:/v probe:1 cat /v/f").strip() == "vol"
+        m.succeed("test \"$(docker inspect -f '{{.State.Running}}' task)\" = false")
+
+    with subtest("docker-to-data --go: Docker on the disk, everything back, the old data kept"):
+        print(late.succeed("docker-to-data --go --allow-stop 2>&1"))
+        moved(late)
+        late.succeed("test ! -e /data/.docker-to-data")
+        # the old data, under the bind
+        late.succeed("mkdir -p /mnt/rootfs && mount --bind / /mnt/rootfs")
+        late.succeed("test -d /mnt/rootfs/var/lib/docker/containerd/daemon")
+        late.succeed("test -d /mnt/rootfs/var/lib/docker/volumes/before")
+        late.succeed("umount /mnt/rootfs")
+        assert "already on the disk" in late.succeed("docker-to-data --go 2>&1")
+
+    with subtest("docker-to-data --rollback, then --go again"):
+        print(late.succeed("docker-to-data --rollback 2>&1"))
+        late.fail("mountpoint -q /var/lib/docker")
+        serves(late, "hello")
+        print(late.succeed("docker-to-data --go 2>&1"))
+        moved(late)
+        late.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
         late.shutdown()
 
-    with subtest("boot with the disk: Docker starts on it"):
-        volume(booted.state_dir / "vol.img")
+    with subtest("boot with the moved disk: Docker starts on it, its containers come back"):
+        # the disk docker-to-data filled, on a fresh host: everything Docker
+        # has is on it
+        booted.state_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(late.state_dir / "vol.img", booted.state_dir / "vol.img")
         booted.wait_for_unit("docker.service", timeout=1800)
         wait_mounted(booted, "/data")
         docker_on_disk(booted)
+        moved(booted)
         booted.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
   '';
 }
