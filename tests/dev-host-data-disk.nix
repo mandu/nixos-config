@@ -162,7 +162,9 @@ in
     def serves(m, text):
         m.wait_until_succeeds(f"curl -fsS http://127.0.0.1:5075/ | grep -qx {text}", timeout=300)
 
-    with subtest("disk first, mounted by hand, config later (a switch): Docker left alone"):
+    disk_system = "/run/current-system/specialisation/disk"
+
+    with subtest("disk first, mounted by hand, Docker running on /"):
         volume(late.state_dir / "vol.img")
         late.wait_for_unit("docker.service", timeout=1800)
         late.wait_until_succeeds("test -e /dev/disk/by-id/scsi-0HC_Volume_4712", timeout=600)
@@ -178,26 +180,28 @@ in
         late.succeed("docker run --rm -v before:/v probe:1 sh -c 'echo vol > /v/f'")
         late.succeed("docker run -d --name task probe:1 sleep 100000")
         serves(late, "hello")
+        late.fail("systemctl cat var-lib-docker.mount")
         pid = docker_pid(late)
-        out = late.succeed("/run/current-system/specialisation/disk/bin/switch-to-configuration test 2>&1")
-        print(out)
-        late.wait_for_unit("rc-data-dirs.service")
-        late.succeed("mountpoint -q /data")
-        late.succeed("test -e /dev/rc-data")
-        late.fail("mountpoint -q /var/lib/docker")
-        assert docker_pid(late) == pid, "the switch restarted Docker"
-        assert claude_tmpdir(late) == "/data/tmp", claude_tmpdir(late)
-        late.succeed("docker volume inspect before")
-        late.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
 
-    with subtest("docker-to-data: a dry run, then a refusal, change nothing"):
-        print(late.succeed("docker-to-data 2>&1"))
-        out = late.fail("docker-to-data --go 2>&1")
+    def untouched(m):
+        assert docker_pid(m) == pid, "Docker restarted"
+        m.fail("mountpoint -q /var/lib/docker")
+        # no config yet that would bind the disk at a boot
+        m.fail("systemctl cat var-lib-docker.mount")
+
+    with subtest("docker-to-data: a dry run, a refusal, an abort after the warm copy"):
+        late.fail("docker-to-data 2>&1")  # no config, none given
+        print(late.succeed(f"docker-to-data --system {disk_system} 2>&1"))
+        out = late.fail(f"docker-to-data --go --system {disk_system} 2>&1")
         print(out)
         assert "task (no)" in out, out
-        assert docker_pid(late) == pid, "Docker restarted"
-        late.fail("mountpoint -q /var/lib/docker")
-        late.succeed("test -z \"$(ls -A /data/docker)\"")
+        untouched(late)
+        late.succeed("test -z \"$(ls -A /data/docker 2>/dev/null)\"")
+        out = late.fail(f"DOCKER_TO_DATA_TEST_ABORT=1 docker-to-data --go --allow-stop --system {disk_system} 2>&1")
+        print(out)
+        untouched(late)
+        late.succeed("test \"$(cat /data/.docker-to-data)\" = moving")
+        late.succeed("test -d /data/docker/containerd")
 
     def moved(m):
         docker_on_disk(m)
@@ -206,24 +210,39 @@ in
         assert m.succeed("docker run --rm -v before:/v probe:1 cat /v/f").strip() == "vol"
         m.succeed("test \"$(docker inspect -f '{{.State.Running}}' task)\" = false")
 
-    with subtest("docker-to-data --go: Docker on the disk, everything back, the old data kept"):
-        print(late.succeed("docker-to-data --go --allow-stop 2>&1"))
+    def old_data(m):
+        m.succeed("mkdir -p /mnt/rootfs && mount --bind / /mnt/rootfs")
+        try:
+            return m.succeed("ls -A /mnt/rootfs/var/lib/docker").split()
+        finally:
+            m.succeed("umount /mnt/rootfs")
+
+    with subtest("docker-to-data --go: switched, Docker on the disk, everything back, the old data kept"):
+        print(late.succeed(f"docker-to-data --go --allow-stop --system {disk_system} 2>&1"))
         moved(late)
         late.succeed("test ! -e /data/.docker-to-data")
-        # the old data, under the bind
-        late.succeed("mkdir -p /mnt/rootfs && mount --bind / /mnt/rootfs")
-        late.succeed("test -d /mnt/rootfs/var/lib/docker/containerd/daemon")
-        late.succeed("test -d /mnt/rootfs/var/lib/docker/volumes/before")
-        late.succeed("umount /mnt/rootfs")
+        late.succeed("systemctl cat var-lib-docker.mount")
+        late.succeed("test -e /dev/rc-data")
+        assert claude_tmpdir(late) == "/data/tmp", claude_tmpdir(late)
+        assert "containerd" in old_data(late)
+        late.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
         assert "already on the disk" in late.succeed("docker-to-data --go 2>&1")
 
-    with subtest("docker-to-data --rollback, then --go again"):
+    with subtest("--rollback; moving again needs --discard-disk-changes"):
         print(late.succeed("docker-to-data --rollback 2>&1"))
         late.fail("mountpoint -q /var/lib/docker")
         serves(late, "hello")
-        print(late.succeed("docker-to-data --go 2>&1"))
+        late.fail("docker-to-data --free-old --go 2>&1")
+        print(late.fail("docker-to-data --go 2>&1"))
+        print(late.succeed("docker-to-data --go --discard-disk-changes 2>&1"))
         moved(late)
-        late.succeed("test -z \"$(systemctl list-units --failed --plain --no-legend)\"")
+
+    with subtest("--free-old: a dry run, then the old data goes, Docker unaffected"):
+        print(late.succeed("docker-to-data --free-old 2>&1"))
+        assert "containerd" in old_data(late)
+        print(late.succeed("docker-to-data --free-old --go 2>&1"))
+        assert old_data(late) == [], old_data(late)
+        moved(late)
         late.shutdown()
 
     with subtest("boot with the moved disk: Docker starts on it, its containers come back"):
