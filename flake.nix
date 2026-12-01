@@ -97,10 +97,18 @@
     };
 
 
+    # Tools for the dev hosts, run there with nix run.
+    packages = nixpkgs-hub.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
+      docker-to-data = nixpkgs-hub.legacyPackages.${system}.callPackage ./packages/docker-to-data.nix { };
+    });
+
     # VM tests. The Hetzner hosts have no KVM: they run, slowly, under TCG.
     checks = nixpkgs-hub.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
       dev-host-data-disk =
-        nixpkgs-hub.legacyPackages.${system}.testers.runNixOSTest ./tests/dev-host-data-disk.nix;
+        nixpkgs-hub.legacyPackages.${system}.testers.runNixOSTest {
+          imports = [ ./tests/dev-host-data-disk.nix ];
+          defaults.environment.systemPackages = [ self.packages.${system}.docker-to-data ];
+        };
     });
 
     darwinConfigurations = {
